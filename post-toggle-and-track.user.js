@@ -2,7 +2,7 @@
 // @name         [Reddit] Post Toggle & Track
 // @namespace    https://github.com/myouisaur/Reddit
 // @icon         https://www.reddit.com/favicon.ico
-// @version      5.0
+// @version      6.0
 // @description  Adds a toggle button to cleanly collapse posts and a tracker for downloaded posts.
 // @author       Xiv
 // @match        *://*.reddit.com/*
@@ -12,7 +12,9 @@
 // @grant        GM_deleteValue
 // @grant        GM_xmlhttpRequest
 // @grant        GM_addValueChangeListener
+// @grant        GM_removeValueChangeListener
 // @grant        GM_registerMenuCommand
+// @connect      reddit-toggle-and-track.myouisaur.workers.dev
 // @connect      api.github.com
 // @connect      raw.githubusercontent.com
 // @connect      *
@@ -50,25 +52,39 @@
     const CONFIG = {
         UI_PREFIX: 'xiv-rdt',
         STORAGE_KEYS: {
-            V2_DATA: 'xiv_reddit_data_v2', // Upgraded schema for cloud sync
+            V2_DATA: 'xiv_reddit_data_v2',
+            BASE: 'xiv_reddit_base_v1',
             TOKEN: 'xiv_github_token',
             DIRTY: 'xiv_sync_dirty',
             LAST_FETCH: 'xiv_last_fetch',
-            MUTEX: 'xiv_global_mutex',
-            SYNC_LOCK: 'xiv_cloud_sync_lock',
+            TICKETS: 'xiv_reddit_tickets',
             LEGACY_COLLAPSED: 'xiv_collapsed_posts',
             LEGACY_DOWNLOADED: 'xiv_downloaded_posts'
         },
+
+        // --- Cross-Tab Ticket Lock (Bakery Algorithm — Xiv Media Downloader) ---
+        TICKET_STALE_MS: 4000,
+        TICKET_HEARTBEAT_MS: 1500,
+        TICKET_FALLBACK_POLL_MS: 250,
+        TICKET_ACQUIRE_TIMEOUT_MS: 20000,
+
+        // --- Sync Timing & Reliability ---
+        LOCAL_PUSH_DEBOUNCE_MS: 300,          // Coalesces rapid clicks while pushing sub-second
+        CLOUD_POLL_INTERVAL_MS: 10000,        // Background pull cadence while tab is visible
+        CLOUD_FOCUS_THROTTLE_MS: 1500,        // Pull immediately when switching back to Reddit
+        CLOUD_REQUEST_TIMEOUT_MS: 30000,
+        CLOUD_WRITE_MIN_GAP_MS: 500,
+        CLOUD_RATE_LIMIT_BACKOFF_MS: 60 * 60 * 1000,
+        SYNC_MAX_CONFLICT_RETRIES: 4,
+        SYNC_MAX_PASSES: 5,
+        SYNC_CONFLICT_RETRY_MS: 250,
+        SYNC_TRANSIENT_RETRY_BASE_MS: 1000,
+        SYNC_RETRY_LATER_MS: 15000,
+        SYNC_RETRY_LATER_MAX: 5,
+
         SELECTORS: {
             CONTAINER: 'div.content',
-            // Ordered fallbacks for the comments-mode observer target. Deliberately
-            // narrower than CONTAINER — old Reddit nests the real sidebar (SIDEBAR)
-            // inside div.content, and observing CONTAINER would also pick up
-            // sidebar-injected widgets (e.g. "recommended posts") that reuse the
-            // same .thing.link markup as real posts.
             COMMENTS_CONTAINER: ['#siteTable', 'div.sitetable', 'div.content'],
-            // The real Reddit sidebar (search box, subreddit info, recommended
-            // posts). Anything found inside here is never a post we should touch.
             SIDEBAR: 'div.side',
             POST: '.thing.link'
         },
@@ -94,43 +110,317 @@
         },
         OBSERVER_DEBOUNCE_MS: 100,
         ANIMATION_MS: 300,
-        COLLAPSED_HEIGHT: 36,
-        CLOUD_HISTORY_THROTTLE_MS: 10000,
-        CLOUD_FOCUS_THROTTLE_MS: 2000,
-        CLOUD_REQUEST_TIMEOUT_MS: 15000,
-        CLOUD_RATE_LIMIT_BACKOFF_MS: 60 * 60 * 1000,
-        CLOUD_PUSH_RETRY_LIMIT: 3
+        COLLAPSED_HEIGHT: 36
     };
 
     let debounceTimer = null;
 
     // =========================================================
-    // CLOUD API ENGINE
+    // CROSS-TAB TICKET LOCK (Bakery Algorithm — Xiv Media Downloader)
+    // =========================================================
+    function createTicketLock(storageKey, label) {
+        const tabId = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+        let heartbeatTimer = null;
+
+        function readTickets() {
+            try {
+                const parsed = JSON.parse(GM_getValue(storageKey, '{}'));
+                return (parsed && typeof parsed === 'object') ? parsed : {};
+            } catch (e) {
+                return {};
+            }
+        }
+
+        function writeTickets(tickets) {
+            try {
+                GM_setValue(storageKey, JSON.stringify(tickets));
+            } catch (e) {
+                console.error(`[Reddit Tracker][${label}] Failed to write ticket table`, e);
+            }
+        }
+
+        function pruneStale(tickets) {
+            const now = Date.now();
+            let changed = false;
+            Object.keys(tickets).forEach(id => {
+                if (now - tickets[id].time > CONFIG.TICKET_STALE_MS) {
+                    delete tickets[id];
+                    changed = true;
+                }
+            });
+            return changed;
+        }
+
+        function hasLowestTicket(tickets) {
+            const mine = tickets[tabId];
+            if (!mine) return false;
+            return Object.keys(tickets).every(id => {
+                if (id === tabId) return true;
+                const other = tickets[id];
+                if (other.num !== mine.num) return other.num > mine.num;
+                return id > tabId;
+            });
+        }
+
+        function waitForChange(timeoutMs) {
+            return new Promise(resolve => {
+                let settled = false;
+                let listenerHandle = null;
+                let fallbackTimer = null;
+
+                const done = () => {
+                    if (settled) return;
+                    settled = true;
+                    if (listenerHandle !== null && typeof GM_removeValueChangeListener === 'function') {
+                        try { GM_removeValueChangeListener(listenerHandle); } catch (e) {}
+                    }
+                    if (fallbackTimer) clearTimeout(fallbackTimer);
+                    resolve();
+                };
+
+                if (typeof GM_addValueChangeListener === 'function') {
+                    try {
+                        listenerHandle = GM_addValueChangeListener(storageKey, done);
+                    } catch (e) {
+                        listenerHandle = null;
+                    }
+                }
+                fallbackTimer = setTimeout(done, timeoutMs);
+            });
+        }
+
+        async function acquire() {
+            const startedAt = Date.now();
+            let tickets = readTickets();
+            pruneStale(tickets);
+            const myNum = 1 + Object.values(tickets).reduce((max, t) => Math.max(max, t.num), 0);
+            tickets[tabId] = { num: myNum, time: Date.now() };
+            writeTickets(tickets);
+
+            while (true) {
+                tickets = readTickets();
+                let changed = pruneStale(tickets);
+                if (!tickets[tabId]) {
+                    tickets[tabId] = { num: myNum, time: Date.now() };
+                    changed = true;
+                }
+                if (changed) writeTickets(tickets);
+
+                if (hasLowestTicket(tickets)) return;
+
+                if (Date.now() - startedAt > CONFIG.TICKET_ACQUIRE_TIMEOUT_MS) {
+                    console.warn(`[Reddit Tracker][${label}] Fair-turn timeout — forcing execution.`);
+                    return;
+                }
+
+                await waitForChange(CONFIG.TICKET_FALLBACK_POLL_MS * 4);
+            }
+        }
+
+        function release() {
+            if (heartbeatTimer) {
+                clearInterval(heartbeatTimer);
+                heartbeatTimer = null;
+            }
+            const tickets = readTickets();
+            if (tickets[tabId]) {
+                delete tickets[tabId];
+                writeTickets(tickets);
+            }
+        }
+
+        function startHeartbeat() {
+            heartbeatTimer = setInterval(() => {
+                const tickets = readTickets();
+                if (tickets[tabId]) {
+                    tickets[tabId].time = Date.now();
+                    writeTickets(tickets);
+                }
+            }, CONFIG.TICKET_HEARTBEAT_MS);
+        }
+
+        async function withLock(callback) {
+            await acquire();
+            startHeartbeat();
+            try {
+                return await callback();
+            } finally {
+                release();
+            }
+        }
+
+        return { withLock };
+    }
+
+    const PostLock = createTicketLock(CONFIG.STORAGE_KEYS.TICKETS, 'PostLock');
+
+    // =========================================================
+    // THREE-WAY REDDIT STATE MERGE ENGINE (Pure Logic)
+    // =========================================================
+    // Each Reddit post (`t3_xxxxx`) has two independent flags:
+    //   c: collapsed (boolean)
+    //   d: downloaded (boolean)
+    //
+    // Storage rule:
+    //   - Either c or d is true  -> kept in Map & JSON ({ c, d, t })
+    //   - Both c and d are false -> deleted from Map & JSON!
+    //
+    // Three-way merge evaluates `c` and `d` independently against `baseMap`:
+    //   - Flag was true in base  -> stays true only if BOTH local & cloud still have it true
+    //   - Flag was false in base -> becomes true if EITHER local or cloud turned it true
+    const RedditMerge = {
+        toMap(raw) {
+            const map = new Map();
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return map;
+
+            for (const [id, val] of Object.entries(raw)) {
+                if (!id || id === '__proto__' || !val || typeof val !== 'object') continue;
+                const c = val.c === true;
+                const d = val.d === true;
+                if (!c && !d) continue; // Discard { c: false, d: false } tombstones!
+                const t = Number.isFinite(val.t) ? val.t : Date.now();
+                map.set(id, { c, d, t });
+            }
+            return map;
+        },
+
+        // Detects if a raw payload contains dead `{ c: false, d: false }` entries
+        // so the first sync rewrites and cleans the GitHub JSON file automatically.
+        hasInactiveLeftovers(raw) {
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+            return Object.values(raw).some(val => !val || typeof val !== 'object' || (!val.c && !val.d));
+        },
+
+        toPayload(map) {
+            const entries = Array.from(map.entries()).sort((a, b) => (a[1].t - b[1].t) || a[0].localeCompare(b[0]));
+            const obj = {};
+            for (const [id, state] of entries) {
+                if (state.c || state.d) {
+                    obj[id] = { c: Boolean(state.c), d: Boolean(state.d), t: state.t };
+                }
+            }
+            return obj;
+        },
+
+        toBasePayload(map) {
+            const obj = {};
+            for (const [id, state] of map.entries()) {
+                const mask = (state.c ? 1 : 0) | (state.d ? 2 : 0);
+                if (mask > 0) obj[id] = mask;
+            }
+            return obj;
+        },
+
+        fromBasePayload(raw) {
+            const map = new Map();
+            if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return map;
+
+            for (const [id, val] of Object.entries(raw)) {
+                if (!id || id === '__proto__') continue;
+                if (typeof val === 'number') {
+                    const c = (val & 1) !== 0;
+                    const d = (val & 2) !== 0;
+                    if (c || d) map.set(id, { c, d });
+                } else if (val && typeof val === 'object') {
+                    const c = val.c === true;
+                    const d = val.d === true;
+                    if (c || d) map.set(id, { c, d });
+                }
+            }
+            return map;
+        },
+
+        sameState(mapA, mapB) {
+            if (!mapA || !mapB || mapA.size !== mapB.size) return false;
+            for (const [id, stateA] of mapA.entries()) {
+                const stateB = mapB.get(id);
+                if (!stateB) return false;
+                if (Boolean(stateA.c) !== Boolean(stateB.c) || Boolean(stateA.d) !== Boolean(stateB.d)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+
+        merge(localMap, cloudMap, baseMap) {
+            const result = new Map();
+            const allIds = new Set([...cloudMap.keys(), ...localMap.keys()]);
+
+            allIds.forEach(id => {
+                const loc = localMap.get(id);
+                const cld = cloudMap.get(id);
+                const base = baseMap ? baseMap.get(id) : null;
+
+                const locC = Boolean(loc && loc.c);
+                const cldC = Boolean(cld && cld.c);
+                const baseC = Boolean(base && base.c);
+                const mergedC = baseMap ? (baseC ? (locC && cldC) : (locC || cldC)) : (locC || cldC);
+
+                const locD = Boolean(loc && loc.d);
+                const cldD = Boolean(cld && cld.d);
+                const baseD = Boolean(base && base.d);
+                const mergedD = baseMap ? (baseD ? (locD && cldD) : (locD || cldD)) : (locD || cldD);
+
+                if (!mergedC && !mergedD) return; // Both flags off -> deleted everywhere!
+
+                const locT = (loc && Number.isFinite(loc.t)) ? loc.t : 0;
+                const cldT = (cld && Number.isFinite(cld.t)) ? cld.t : 0;
+                result.set(id, {
+                    c: mergedC,
+                    d: mergedD,
+                    t: Math.max(locT, cldT) || Date.now()
+                });
+            });
+
+            return result;
+        }
+    };
+
+    // =========================================================
+    // CLOUD API ENGINE (Versioned Compare-and-Swap)
     // =========================================================
     const CloudAPI = {
         rateLimitResetTime: 0,
+        _putChain: Promise.resolve(),
 
         isRateLimited() {
             return Date.now() < this.rateLimitResetTime;
         },
 
-        handleRateLimit(status) {
-            if (status === 403 || status === 429) {
-                this.rateLimitResetTime = Date.now() + CONFIG.CLOUD_RATE_LIMIT_BACKOFF_MS;
-                console.warn('[Reddit Tracker] GitHub API rate limit hit. Pausing cloud sync for 1 hour.');
-                UI.showAuthToast('GitHub Sync: Rate limit reached. Pausing sync for 1 hour.', 'warning');
-                return true;
+        buildError(message, { isTransient = false, isConflict = false } = {}) {
+            return Object.assign(new Error(message), { isTransient, isConflict });
+        },
+
+        handleRateLimit(res) {
+            if (res.status !== 403 && res.status !== 429) return false;
+            if (res.status === 403 && !JSON.stringify(res.response || '').toLowerCase().includes('rate limit')) {
+                return false;
             }
-            return false;
+            this.rateLimitResetTime = Date.now() + CONFIG.CLOUD_RATE_LIMIT_BACKOFF_MS;
+            console.warn('[Reddit Tracker] GitHub API rate limit hit. Pausing cloud sync for 1 hour.');
+            UI.showAuthToast('GitHub Sync: Rate limit reached. Pausing sync for 1 hour.', 'warning');
+            return true;
+        },
+
+        parseVersionHeader(headersText) {
+            const match = /^x-cloud-version:\s*(\S+)/im.exec(headersText || '');
+            return match ? match[1] : null;
         },
 
         getToken() {
             return (GM_getValue(CONFIG.STORAGE_KEYS.TOKEN, '') || '').trim();
         },
 
+        isValid() {
+            return Boolean(this.getToken());
+        },
+
         async promptForToken() {
             const currentToken = this.getToken();
-            const newToken = window.prompt('[Reddit Post Toggle & Track]\n\nEnter your GitHub Personal Access Token to enable cloud sync:\n\n(Leave blank to remove your token)', currentToken);
+            const newToken = window.prompt(
+                '[Reddit Post Toggle & Track]\n\nEnter your GitHub Personal Access Token to enable cloud sync:\n\n(Leave blank to remove your token)',
+                currentToken
+            );
 
             if (newToken !== null) {
                 const trimmedToken = newToken.trim();
@@ -140,11 +430,12 @@
                     return false;
                 }
                 GM_setValue(CONFIG.STORAGE_KEYS.TOKEN, trimmedToken);
+                this.rateLimitResetTime = 0;
                 try {
                     await Storage.fetchCloudBackground(true);
                     UI.showAuthToast('GitHub Token authenticated and synced successfully!', 'success');
                 } catch (e) {
-                    console.warn(`[Reddit Tracker] Initial sync failed:`, e);
+                    console.warn('[Reddit Tracker] Initial sync failed:', e);
                 }
                 return true;
             }
@@ -161,218 +452,155 @@
             };
         },
 
-        fetch(targetPath = CLOUD_CONFIG.PATH) {
+        fetchVersioned(targetPath = CLOUD_CONFIG.PATH) {
             return new Promise((resolve, reject) => {
-                if (!this.getToken()) return resolve({});
+                if (!this.getToken()) return resolve({ data: null, version: null });
                 if (this.isRateLimited()) return reject(new Error('GitHub API is currently rate limited.'));
-
-                const cacheBusterUrl = `${CLOUD_CONFIG.WORKER_URL}?t=${Date.now()}`;
 
                 GM_xmlhttpRequest({
                     method: 'GET',
-                    url: cacheBusterUrl,
+                    url: CLOUD_CONFIG.WORKER_URL,
                     headers: this.getHeaders(targetPath),
                     responseType: 'json',
                     timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
-                        if (this.handleRateLimit(res.status)) {
-                            return reject(new Error('Rate limit hit.'));
+                        if (this.handleRateLimit(res)) return reject(new Error('Rate limit hit.'));
+
+                        if (res.status === 401 || res.status === 403) {
+                            UI.showAuthToast('GitHub Sync: Invalid or unauthorized token. Click to update.', 'error');
+                            return reject(new Error('Invalid or unauthorized GitHub token.'));
                         }
-                        if (res.status === 401 || res.status === 400) {
-                            UI.showAuthToast('GitHub Sync: Invalid or expired token. Click to update.', 'error');
-                            return resolve({});
-                        }
+
                         if (res.status === 200) {
                             let data = res.response;
                             if (typeof data === 'string') {
-                                try { data = JSON.parse(data); } catch (e) { resolve({}); return; }
+                                try { data = JSON.parse(data); }
+                                catch (e) { return reject(new Error('Invalid JSON from cloud worker.')); }
                             }
-                            resolve(data);
+                            resolve({
+                                data: data ?? {},
+                                version: this.parseVersionHeader(res.responseHeaders)
+                            });
                         } else if (res.status === 404) {
-                            resolve({});
+                            resolve({ data: null, version: null });
                         } else {
-                            reject(new Error(`Fetch failed: ${res.status}`));
+                            reject(this.buildError(`Fetch failed with status ${res.status}`, {
+                                isTransient: res.status >= 500
+                            }));
                         }
                     },
-                    onerror: reject,
-                    ontimeout: reject
+                    onerror: () => reject(this.buildError('Network error while contacting cloud worker.', { isTransient: true })),
+                    ontimeout: () => reject(this.buildError('Cloud fetch timed out.', { isTransient: true }))
                 });
             });
         },
 
-        put(targetPath, payloadData) {
+        put(targetPath, payloadData, expectedVersion = null) {
+            const result = this._putChain.then(() => this._putNow(targetPath, payloadData, expectedVersion));
+            this._putChain = result
+                .catch(() => {})
+                .then(() => new Promise(resolve => setTimeout(resolve, CONFIG.CLOUD_WRITE_MIN_GAP_MS)));
+            return result;
+        },
+
+        _putNow(targetPath, payloadData, expectedVersion) {
             return new Promise((resolve, reject) => {
                 if (!this.getToken()) return reject(new Error('No GitHub token configured.'));
                 if (this.isRateLimited()) return reject(new Error('GitHub API is currently rate limited.'));
 
+                const headers = {
+                    ...this.getHeaders(targetPath),
+                    'Content-Type': 'application/json'
+                };
+                if (expectedVersion) headers['X-Expected-Version'] = expectedVersion;
+
                 GM_xmlhttpRequest({
                     method: 'PUT',
                     url: CLOUD_CONFIG.WORKER_URL,
-                    headers: { ...this.getHeaders(targetPath), 'Content-Type': 'application/json' },
+                    headers,
                     data: JSON.stringify(payloadData),
                     responseType: 'json',
                     timeout: CONFIG.CLOUD_REQUEST_TIMEOUT_MS,
                     onload: (res) => {
-                        if (this.handleRateLimit(res.status)) {
-                            return reject(new Error('Rate limit hit.'));
+                        if (this.handleRateLimit(res)) return reject(new Error('Rate limit hit.'));
+
+                        if (res.status === 401 || res.status === 403) {
+                            UI.showAuthToast('GitHub Sync: Invalid or unauthorized token. Click to update.', 'error');
+                            return reject(new Error('Token rejected by server.'));
                         }
-                        if (res.status === 401 || res.status === 400) {
-                            UI.showAuthToast('GitHub Sync: Invalid or expired token. Click to update.', 'error');
-                            return reject(new Error(`Token rejected by server.`));
+
+                        if (res.status >= 200 && res.status < 300) {
+                            resolve({ version: this.parseVersionHeader(res.responseHeaders) });
+                        } else {
+                            let msg = `HTTP ${res.status}`;
+                            if (res.response && res.response.error) msg += `: ${res.response.error}`;
+                            reject(this.buildError(msg, {
+                                isConflict: res.status === 409 || res.status === 422,
+                                isTransient: res.status >= 500
+                            }));
                         }
-                        if (res.status >= 200 && res.status < 300) resolve();
-                        else reject(new Error(`Upload failed: ${res.status}`));
                     },
-                    onerror: reject,
-                    ontimeout: reject
+                    onerror: () => reject(this.buildError('Network error while uploading to cloud worker.', { isTransient: true })),
+                    ontimeout: () => reject(this.buildError('Cloud upload timed out.', { isTransient: true }))
                 });
             });
         }
     };
 
     // =========================================================
-    // STORAGE & SYNC MODULE
+    // STORAGE & SYNC MODULE (Xiv Media Downloader Architecture)
     // =========================================================
     const Storage = {
-        data: {},
+        _map: new Map(), // postId -> { c, d, t } (ONLY posts where c === true || d === true)
         _taskQueue: Promise.resolve(),
+        _syncInFlight: null,
+        _syncRerunRequested: false,
+        _pushDebounceTimer: null,
+        _retryLaterTimer: null,
+        _retryLaterCount: 0,
+        _lastSyncError: '',
 
         async init() {
-            this.loadLocal();
+            this.migrateFromLegacyIfNeeded();
+            this._map = this._readFreshLocalMap();
+            this._cleanupInactiveLocalEntries();
             this.setupCrossTabSync();
             this.setupDirtyListener();
 
             if (!CloudAPI.getToken()) {
                 UI.showAuthToast('GitHub Sync: Token missing. Click to add.', 'error');
             } else {
-                this.fetchCloudBackground(true);
+                this.fetchCloudBackground(true).catch(() => {});
             }
         },
 
-        _queueTask(taskFn) {
-            this._taskQueue = this._taskQueue.then(taskFn).catch(e => {
-                console.error('[Reddit Tracker] Task queue exception', e);
-            });
-            return this._taskQueue;
-        },
+        migrateFromLegacyIfNeeded() {
+            if (GM_getValue(CONFIG.STORAGE_KEYS.V2_DATA, null) !== null) return;
 
-        async _withLock(callback) {
-            const lockKey = CONFIG.STORAGE_KEYS.MUTEX;
-            const myId = Math.random().toString(36).substring(2, 10);
-            let attempts = 0;
-
-            while (attempts < 200) {
-                const lockStr = GM_getValue(lockKey, null);
-                let currentLock = null;
-                try { currentLock = lockStr ? JSON.parse(lockStr) : null; } catch(e) {}
-
-                const now = Date.now();
-                if (!currentLock || (now - currentLock.time > 3000)) {
-                    GM_setValue(lockKey, JSON.stringify({ id: myId, time: now }));
-                    await new Promise(r => setTimeout(r, 20));
-
-                    const verifyStr = GM_getValue(lockKey, null);
-                    let verifyLock = null;
-                    try { verifyLock = verifyStr ? JSON.parse(verifyStr) : null; } catch(e) {}
-
-                    if (verifyLock && verifyLock.id === myId) {
-                        try { return await callback(); }
-                        finally {
-                            await new Promise(r => setTimeout(r, 75));
-                            GM_setValue(lockKey, null);
-                        }
-                    }
-                }
-                const jitter = Math.floor(Math.random() * 40) + 20;
-                await new Promise(r => setTimeout(r, jitter));
-                attempts++;
-            }
-            console.warn('[Reddit Tracker] Global mutex timeout. Forcing execution.');
-            return await callback();
-        },
-
-        setupDirtyListener() {
-            if (typeof GM_addValueChangeListener === 'function') {
-                GM_addValueChangeListener(CONFIG.STORAGE_KEYS.DIRTY, (key, oldValue, newValue, remote) => {
-                    if (newValue === true && document.visibilityState === 'visible') {
-                        setTimeout(() => this.pushToCloud(), 200);
-                    }
-                });
-            }
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible' && GM_getValue(CONFIG.STORAGE_KEYS.DIRTY, false)) {
-                    setTimeout(() => this.pushToCloud(), 200);
-                }
-            });
-        },
-
-        async fetchCloudBackground(force = false, isFocusEvent = false) {
-            if (!CloudAPI.getToken() || CloudAPI.isRateLimited()) return;
-
-            const now = Date.now();
-            const lastFetch = GM_getValue(CONFIG.STORAGE_KEYS.LAST_FETCH, 0);
-            const isDirty = GM_getValue(CONFIG.STORAGE_KEYS.DIRTY, false);
-
-            if (!force && !isDirty) {
-                if (isFocusEvent && (now - lastFetch < CONFIG.CLOUD_FOCUS_THROTTLE_MS)) return;
-                if (!isFocusEvent && (now - lastFetch < CONFIG.CLOUD_HISTORY_THROTTLE_MS)) return;
-            }
-
-            GM_setValue(CONFIG.STORAGE_KEYS.LAST_FETCH, now);
-
-            try {
-                const cloudData = await CloudAPI.fetch();
-                if (cloudData && Object.keys(cloudData).length > 0) {
-                    await this._queueTask(() => this._withLock(async () => {
-                        this.loadLocal();
-                        this.mergeData(cloudData);
-                    }));
-                }
-                if (isDirty) {
-                    await this.pushToCloud();
-                }
-            } catch (e) {
-                console.warn(`[Reddit Tracker] Background sync failed:`, e);
-            }
-        },
-
-        loadLocal() {
-            try {
-                const rawV2 = GM_getValue(CONFIG.STORAGE_KEYS.V2_DATA, null);
-                if (rawV2) {
-                    this.data = JSON.parse(rawV2);
-                } else {
-                    this.migrateFromLegacy();
-                }
-            } catch (e) {
-                this.data = {};
-            }
-        },
-
-        migrateFromLegacy() {
-            // One-Time V1 Array Migration
             let legacyCollapsed = [];
             let legacyDownloaded = [];
-            try { legacyCollapsed = JSON.parse(GM_getValue(CONFIG.STORAGE_KEYS.LEGACY_COLLAPSED, '[]')); } catch(e){}
-            try { legacyDownloaded = JSON.parse(GM_getValue(CONFIG.STORAGE_KEYS.LEGACY_DOWNLOADED, '[]')); } catch(e){}
+            try { legacyCollapsed = JSON.parse(GM_getValue(CONFIG.STORAGE_KEYS.LEGACY_COLLAPSED, '[]')); } catch (e) {}
+            try { legacyDownloaded = JSON.parse(GM_getValue(CONFIG.STORAGE_KEYS.LEGACY_DOWNLOADED, '[]')); } catch (e) {}
 
             const migrated = {};
             const now = Date.now();
 
-            legacyCollapsed.forEach(id => {
-                if (!migrated[id]) migrated[id] = { c: false, d: false, t: now };
-                migrated[id].c = true;
-            });
-            legacyDownloaded.forEach(id => {
-                if (!migrated[id]) migrated[id] = { c: false, d: false, t: now };
-                migrated[id].d = true;
-            });
+            if (Array.isArray(legacyCollapsed)) {
+                legacyCollapsed.forEach(id => {
+                    if (!id) return;
+                    if (!migrated[id]) migrated[id] = { c: false, d: false, t: now };
+                    migrated[id].c = true;
+                });
+            }
+            if (Array.isArray(legacyDownloaded)) {
+                legacyDownloaded.forEach(id => {
+                    if (!id) return;
+                    if (!migrated[id]) migrated[id] = { c: false, d: false, t: now };
+                    migrated[id].d = true;
+                });
+            }
 
-            this.data = migrated;
-
-            // Write synchronously (not the debounced saveLocal) so the new schema is
-            // durably persisted before the old keys it was migrated from are removed.
-            GM_setValue(CONFIG.STORAGE_KEYS.V2_DATA, JSON.stringify(this.data));
+            GM_setValue(CONFIG.STORAGE_KEYS.V2_DATA, JSON.stringify(migrated));
             this.cleanupLegacyKey(CONFIG.STORAGE_KEYS.LEGACY_COLLAPSED);
             this.cleanupLegacyKey(CONFIG.STORAGE_KEYS.LEGACY_DOWNLOADED);
         },
@@ -387,127 +615,343 @@
             }
         },
 
-        saveLocal() {
-            setTimeout(() => {
-                GM_setValue(CONFIG.STORAGE_KEYS.V2_DATA, JSON.stringify(this.data));
-            }, 0);
+        _queueTask(taskFn) {
+            this._taskQueue = this._taskQueue.then(taskFn).catch(e => {
+                console.error('[Reddit Tracker] Task queue exception', e);
+            });
+            return this._taskQueue;
         },
 
-        mergeData(remoteData) {
-            let changed = false;
-            for (const [id, remoteState] of Object.entries(remoteData)) {
-                const localState = this.data[id];
-                if (!localState || remoteState.t > localState.t) {
-                    this.data[id] = remoteState;
-                    changed = true;
-                    document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
-                        detail: { id: id, state: remoteState }
-                    }));
+        _readFreshLocalMap() {
+            try {
+                const rawV2 = GM_getValue(CONFIG.STORAGE_KEYS.V2_DATA, null);
+                if (!rawV2) return new Map();
+                return RedditMerge.toMap(JSON.parse(rawV2));
+            } catch (e) {
+                console.warn('[Reddit Tracker] Local storage unreadable; preserving in-memory state.');
+                return new Map(this._map);
+            }
+        },
+
+        // Purges any old `{ c: false, d: false }` tombstones from local storage once at startup
+        _cleanupInactiveLocalEntries() {
+            try {
+                const rawStr = GM_getValue(CONFIG.STORAGE_KEYS.V2_DATA, null);
+                if (!rawStr) return;
+                const parsed = JSON.parse(rawStr);
+                if (RedditMerge.hasInactiveLeftovers(parsed)) {
+                    GM_setValue(CONFIG.STORAGE_KEYS.V2_DATA, JSON.stringify(RedditMerge.toPayload(this._map)));
+                }
+            } catch (e) {}
+        },
+
+        _readBase() {
+            try {
+                const raw = GM_getValue(CONFIG.STORAGE_KEYS.BASE, null);
+                if (!raw) return null;
+                return RedditMerge.fromBasePayload(JSON.parse(raw));
+            } catch (e) {
+                return null;
+            }
+        },
+
+        _writeBase(mergedMap) {
+            GM_setValue(CONFIG.STORAGE_KEYS.BASE, JSON.stringify(RedditMerge.toBasePayload(mergedMap)));
+        },
+
+        _setDirty(isDirty) {
+            if (GM_getValue(CONFIG.STORAGE_KEYS.DIRTY, false) !== isDirty) {
+                GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, isDirty);
+            }
+        },
+
+        // Diffs old vs. new map and dispatches DOM sync events for any added, changed, or removed post
+        _applyMapAndNotifyUI(nextMap) {
+            const changedEntries = [];
+
+            for (const [id, nextState] of nextMap.entries()) {
+                const prev = this._map.get(id);
+                if (!prev || prev.c !== nextState.c || prev.d !== nextState.d) {
+                    changedEntries.push([id, { c: nextState.c, d: nextState.d }]);
                 }
             }
-            if (changed) this.saveLocal();
+
+            for (const id of this._map.keys()) {
+                if (!nextMap.has(id)) {
+                    changedEntries.push([id, { c: false, d: false }]);
+                }
+            }
+
+            this._map = new Map(nextMap);
+
+            for (const [id, state] of changedEntries) {
+                document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
+                    detail: { id, state }
+                }));
+            }
         },
 
+        // Instant zero-polling sync across all open Reddit tabs on the same browser
         setupCrossTabSync() {
+            if (typeof GM_addValueChangeListener !== 'function') return;
+            GM_addValueChangeListener(CONFIG.STORAGE_KEYS.V2_DATA, (key, oldValue, newValue, remote) => {
+                if (!remote) return;
+                try {
+                    const remoteLocalMap = RedditMerge.toMap(JSON.parse(newValue || '{}'));
+                    this._applyMapAndNotifyUI(remoteLocalMap);
+                } catch (e) {
+                    console.warn('[Reddit Tracker] Failed reading cross-tab storage update:', e);
+                }
+            });
+        },
+
+        // Cross-tab dirty hand-off: if a closing/background tab marks dirty, a visible tab finishes the push
+        setupDirtyListener() {
             if (typeof GM_addValueChangeListener === 'function') {
-                GM_addValueChangeListener(CONFIG.STORAGE_KEYS.V2_DATA, (key, oldValue, newValue, remote) => {
-                    if (remote) {
-                        try {
-                            const newObj = JSON.parse(newValue || '{}');
-                            this.mergeData(newObj);
-                        } catch (e) {}
+                GM_addValueChangeListener(CONFIG.STORAGE_KEYS.DIRTY, (key, oldValue, newValue, remote) => {
+                    if (remote && newValue === true && document.visibilityState === 'visible') {
+                        this._scheduleImmediatePush();
                     }
                 });
             }
-        },
 
-        async pushToCloud() {
-            if (!CloudAPI.getToken()) return 'skipped';
-            if (CloudAPI.isRateLimited()) return 'skipped';
-            const syncLockKey = CONFIG.STORAGE_KEYS.SYNC_LOCK;
-            let shouldUpload = false;
-
-            await this._withLock(async () => {
-                if (Date.now() - GM_getValue(syncLockKey, 0) < 5000) {
-                    GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, true);
-                    shouldUpload = false;
+            document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState !== 'visible') return;
+                if (GM_getValue(CONFIG.STORAGE_KEYS.DIRTY, false)) {
+                    this._scheduleImmediatePush();
                 } else {
-                    GM_setValue(syncLockKey, Date.now());
-                    GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, false);
-                    shouldUpload = true;
+                    this.fetchCloudBackground(false, true).catch(() => {});
                 }
             });
+        },
 
-            if (!shouldUpload) return 'queued';
+        _scheduleImmediatePush() {
+            if (this._pushDebounceTimer) clearTimeout(this._pushDebounceTimer);
+            this._pushDebounceTimer = setTimeout(() => {
+                this._pushDebounceTimer = null;
+                this.saveCloud().catch(() => {});
+            }, CONFIG.LOCAL_PUSH_DEBOUNCE_MS);
+        },
 
+        _scheduleRetryLater() {
+            if (this._retryLaterTimer || this._retryLaterCount >= CONFIG.SYNC_RETRY_LATER_MAX) return;
+            this._retryLaterCount++;
+            this._retryLaterTimer = setTimeout(() => {
+                this._retryLaterTimer = null;
+                this._sync().catch(() => {});
+            }, CONFIG.SYNC_RETRY_LATER_MS);
+        },
+
+        async fetchCloudBackground(force = false, isFocusEvent = false) {
+            if (!CloudAPI.isValid() || CloudAPI.isRateLimited()) return;
+
+            const now = Date.now();
+            const lastFetch = GM_getValue(CONFIG.STORAGE_KEYS.LAST_FETCH, 0);
+            const isDirty = GM_getValue(CONFIG.STORAGE_KEYS.DIRTY, false);
+
+            if (!force && !isDirty) {
+                const throttle = isFocusEvent ? CONFIG.CLOUD_FOCUS_THROTTLE_MS : CONFIG.CLOUD_POLL_INTERVAL_MS;
+                if (now - lastFetch < throttle) return;
+            }
+
+            GM_setValue(CONFIG.STORAGE_KEYS.LAST_FETCH, now);
             try {
-                let pushing = true;
-                let loops = 0;
-
-                while (pushing && loops < CONFIG.CLOUD_PUSH_RETRY_LIMIT) {
-                    loops++;
-
-                    const latestCloudData = await CloudAPI.fetch();
-                    await this._queueTask(() => this._withLock(async () => {
-                        this.loadLocal();
-                        if (latestCloudData && Object.keys(latestCloudData).length > 0) {
-                            this.mergeData(latestCloudData);
-                        }
-                    }));
-
-                    await CloudAPI.put(CLOUD_CONFIG.PATH, this.data);
-
-                    // Converge immediately if new local changes landed mid-upload,
-                    // instead of waiting for the next external trigger to retry
-                    await this._withLock(async () => {
-                        if (!GM_getValue(CONFIG.STORAGE_KEYS.DIRTY, false)) {
-                            pushing = false;
-                        } else {
-                            GM_setValue(syncLockKey, Date.now());
-                            GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, false);
-                        }
-                    });
-                }
-
-                await this._withLock(async () => { GM_setValue(syncLockKey, 0); });
-                return 'synced';
+                await this._sync();
             } catch (e) {
-                await this._withLock(async () => {
-                    GM_setValue(syncLockKey, 0);
-                    GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, true);
-                });
+                if (force) throw e;
+            }
+        },
+
+        async saveCloud() {
+            if (!CloudAPI.isValid() || CloudAPI.isRateLimited()) return 'skipped';
+            await this._sync();
+            return 'synced';
+        },
+
+        _sync() {
+            if (this._syncInFlight) {
+                this._syncRerunRequested = true;
+                return this._syncInFlight;
+            }
+            this._syncInFlight = this._runSyncPasses().finally(() => {
+                this._syncInFlight = null;
+            });
+            return this._syncInFlight;
+        },
+
+        async _runSyncPasses() {
+            let passes = 0;
+            try {
+                do {
+                    this._syncRerunRequested = false;
+                    passes++;
+                    await this._syncOnce();
+                } while (this._syncRerunRequested && passes < CONFIG.SYNC_MAX_PASSES);
+                this._lastSyncError = '';
+                this._retryLaterCount = 0;
+            } catch (e) {
+                if (e.message !== this._lastSyncError) {
+                    console.warn(`[Reddit Tracker] Cloud sync did not finish: ${e.message}`);
+                }
+                this._lastSyncError = e.message;
+                this._scheduleRetryLater();
                 throw e;
             }
         },
 
-        toggleCollapsed(id) {
-            const current = this.data[id] || { c: false, d: false };
-            const newState = !current.c;
+        async _syncOnce() {
+            let lastTransientError = null;
 
-            this.data[id] = { ...current, c: newState, t: Date.now() };
-            document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
-                detail: { id: id, state: this.data[id] }
+            for (let attempt = 1; attempt <= CONFIG.SYNC_MAX_CONFLICT_RETRIES; attempt++) {
+                let delayMs = CONFIG.SYNC_CONFLICT_RETRY_MS;
+                try {
+                    const finished = await this._attemptSync();
+                    if (finished) {
+                        GM_setValue(CONFIG.STORAGE_KEYS.LAST_FETCH, Date.now());
+                        return;
+                    }
+                } catch (e) {
+                    if (!e.isTransient) {
+                        this._setDirty(true);
+                        throw e;
+                    }
+                    lastTransientError = e;
+                    delayMs = CONFIG.SYNC_TRANSIENT_RETRY_BASE_MS * (2 ** (attempt - 1));
+                }
+
+                if (attempt < CONFIG.SYNC_MAX_CONFLICT_RETRIES) {
+                    await new Promise(resolve => setTimeout(resolve, delayMs));
+                }
+            }
+
+            this._setDirty(true);
+            if (lastTransientError) {
+                throw new Error(`Could not reach cloud (${lastTransientError.message}). Saved locally; will retry.`);
+            }
+            throw new Error('Cloud file kept changing while syncing; will retry automatically.');
+        },
+
+        async _attemptSync() {
+            const cloud = await CloudAPI.fetchVersioned(CLOUD_CONFIG.PATH);
+            const cloudFileMissing = cloud.data === null;
+
+            if (!cloudFileMissing && (typeof cloud.data !== 'object' || Array.isArray(cloud.data))) {
+                throw new Error('Cloud JSON format is invalid; sync paused to protect data.');
+            }
+
+            const cloudMap = RedditMerge.toMap(cloud.data);
+            const cloudHadLeftovers = RedditMerge.hasInactiveLeftovers(cloud.data);
+
+            const plan = await this._planMerge(cloudMap, cloudFileMissing, cloudHadLeftovers);
+
+            if (plan.needsPush) {
+                try {
+                    await CloudAPI.put(CLOUD_CONFIG.PATH, RedditMerge.toPayload(plan.merged), cloud.version);
+                } catch (e) {
+                    if (e && e.isConflict) return false; // Another device wrote first — re-fetch & re-merge!
+                    throw e;
+                }
+            }
+
+            await this._commitMerge(plan);
+            return true;
+        },
+
+        async _planMerge(cloudMap, cloudFileMissing, cloudHadLeftovers) {
+            let plan = null;
+            await this._queueTask(() => PostLock.withLock(async () => {
+                const localMap = this._readFreshLocalMap();
+                const baseMap = cloudFileMissing ? null : this._readBase();
+                const merged = RedditMerge.merge(localMap, cloudMap, baseMap);
+
+                const needsPush = cloudFileMissing
+                    ? merged.size > 0
+                    : (cloudHadLeftovers || !RedditMerge.sameState(merged, cloudMap));
+
+                plan = { localMap, baseMap, merged, needsPush };
+            }));
+            return plan;
+        },
+
+        // Layers any toggles clicked *while* the HTTP request was in flight right back on top
+        async _commitMerge(plan) {
+            let hasPendingLocalChanges = false;
+
+            await this._queueTask(() => PostLock.withLock(async () => {
+                const currentMap = this._readFreshLocalMap();
+                const finalMap = RedditMerge.merge(currentMap, plan.merged, plan.localMap);
+
+                const storageChanged = !RedditMerge.sameState(finalMap, currentMap);
+                if (storageChanged) {
+                    GM_setValue(CONFIG.STORAGE_KEYS.V2_DATA, JSON.stringify(RedditMerge.toPayload(finalMap)));
+                }
+                this._applyMapAndNotifyUI(finalMap);
+
+                if (!RedditMerge.sameState(plan.baseMap, plan.merged)) {
+                    this._writeBase(plan.merged);
+                }
+
+                hasPendingLocalChanges = !RedditMerge.sameState(finalMap, plan.merged);
+                this._setDirty(hasPendingLocalChanges);
             }));
 
-            this.saveLocal();
-            GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, true);
+            if (hasPendingLocalChanges) {
+                this._syncRerunRequested = true;
+            }
+        },
+
+        _toggleField(id, field) {
+            if (!id) return;
+            const current = this.getState(id);
+            const nextVal = !current[field];
+            const nextC = field === 'c' ? nextVal : current.c;
+            const nextD = field === 'd' ? nextVal : current.d;
+            const now = Date.now();
+
+            // 1. Optimistic immediate in-memory + DOM update (0ms UI latency)
+            if (nextC || nextD) {
+                this._map.set(id, { c: nextC, d: nextD, t: now });
+            } else {
+                this._map.delete(id);
+            }
+
+            document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
+                detail: { id, state: { c: nextC, d: nextD } }
+            }));
+
+            // 2. Atomic cross-tab locked write (modifies ONLY the toggled flag so another tab's
+            //    edit to the sibling flag is preserved) + immediate coalesced cloud push
+            this._queueTask(() => PostLock.withLock(async () => {
+                const freshMap = this._readFreshLocalMap();
+                const existing = freshMap.get(id) || { c: false, d: false };
+                const updatedC = field === 'c' ? nextVal : Boolean(existing.c);
+                const updatedD = field === 'd' ? nextVal : Boolean(existing.d);
+
+                if (updatedC || updatedD) {
+                    freshMap.set(id, { c: updatedC, d: updatedD, t: now });
+                } else {
+                    freshMap.delete(id); // Both false -> physically removed from JSON!
+                }
+
+                this._map = freshMap;
+                GM_setValue(CONFIG.STORAGE_KEYS.V2_DATA, JSON.stringify(RedditMerge.toPayload(freshMap)));
+                this._setDirty(true);
+            })).then(() => {
+                this._scheduleImmediatePush();
+            });
+        },
+
+        toggleCollapsed(id) {
+            this._toggleField(id, 'c');
         },
 
         toggleDownloaded(id) {
-            const current = this.data[id] || { c: false, d: false };
-            const newState = !current.d;
-
-            this.data[id] = { ...current, d: newState, t: Date.now() };
-            document.dispatchEvent(new CustomEvent(`${CONFIG.UI_PREFIX}-sync`, {
-                detail: { id: id, state: this.data[id] }
-            }));
-
-            this.saveLocal();
-            GM_setValue(CONFIG.STORAGE_KEYS.DIRTY, true);
+            this._toggleField(id, 'd');
         },
 
         getState(id) {
-            return this.data[id] || { c: false, d: false };
+            const entry = this._map.get(id);
+            return entry ? { c: Boolean(entry.c), d: Boolean(entry.d) } : { c: false, d: false };
         }
     };
 
@@ -683,19 +1127,6 @@
         injectStyles() {
             const style = document.createElement('style');
 
-            // Shared styles: always injected regardless of page mode.
-            // These only affect the OP post (.thing.link) and script-owned elements,
-            // so they are safe on both feed and comments pages.
-            //
-            // IMPORTANT: `position: relative` is deliberately NOT set here. Per the
-            // CSS2.1 painting-order spec, positioned elements (even with z-index:
-            // auto) always paint above non-positioned floats, regardless of DOM
-            // order. Old Reddit's sidebar (.side) is a float — so giving the OP
-            // post `position: relative` here would visually stack it above the
-            // sidebar on EVERY page (blocking clicks on comments pages, where no
-            // positioned-ancestor behavior is even needed). It's added back only
-            // in feedOnlyCSS, where it's actually required as an anchor for the
-            // absolutely-positioned collapsed-title element.
             const sharedCSS = `
                 .thing.${CONFIG.CLASSES.PROCESSED} {
                     border-left: 3px solid rgba(128, 128, 128, 0.4) !important;
@@ -748,23 +1179,16 @@
                 }
             `;
 
-            // Feed-only styles: collapse animation and visibility rules.
-            // These use broad .thing selectors that would incorrectly hide comment
-            // elements on /comments/ pages, so they are NEVER injected in comments mode.
             const feedOnlyCSS = PAGE_MODE === 'feed' ? `
                 .thing.${CONFIG.CLASSES.ANIMATING} {
                     transition: max-height ${CONFIG.ANIMATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1), margin-bottom ${CONFIG.ANIMATION_MS}ms cubic-bezier(0.4, 0, 0.2, 1) !important;
                 }
 
                 .thing.${CONFIG.CLASSES.PROCESSED} {
-                    /* Anchor for .xiv-collapsed-title's absolute positioning below.
-                       Feed-only: comments mode has no absolutely-positioned children
-                       and must NOT set this (see sharedCSS comment above). */
                     position: relative !important;
                     overflow: hidden !important;
                 }
 
-                /* Hides the download button completely when the post is collapsed */
                 .thing.${CONFIG.CLASSES.COLLAPSED} .${CONFIG.CLASSES.DOWNLOAD_BTN} {
                     display: none !important;
                 }
@@ -877,20 +1301,22 @@
             style.textContent = sharedCSS + feedOnlyCSS + toastCSS;
             document.head.appendChild(style);
 
-            // Cross-device DOM UI Listener
+            // Cross-device & Cross-tab DOM UI Listener
             document.addEventListener(`${CONFIG.UI_PREFIX}-sync`, (e) => {
                 const { id, state } = e.detail;
                 const post = document.querySelector(`[data-fullname="${id}"]`);
                 if (!post) return;
 
-                const isCurrentlyCollapsed = post.classList.contains(CONFIG.CLASSES.COLLAPSED);
-                const toggleBtn = post.querySelector(`.${CONFIG.CLASSES.TOGGLE_BTN}`);
-                if (state.c && !isCurrentlyCollapsed) {
-                    collapsePost(post);
-                    if (toggleBtn) toggleBtn.setAttribute('title', 'Expand Post');
-                } else if (!state.c && isCurrentlyCollapsed) {
-                    expandPost(post);
-                    if (toggleBtn) toggleBtn.setAttribute('title', 'Collapse Post');
+                if (PAGE_MODE === 'feed') {
+                    const isCurrentlyCollapsed = post.classList.contains(CONFIG.CLASSES.COLLAPSED);
+                    const toggleBtn = post.querySelector(`.${CONFIG.CLASSES.TOGGLE_BTN}`);
+                    if (state.c && !isCurrentlyCollapsed) {
+                        collapsePost(post);
+                        if (toggleBtn) toggleBtn.setAttribute('title', 'Expand Post');
+                    } else if (!state.c && isCurrentlyCollapsed) {
+                        expandPost(post);
+                        if (toggleBtn) toggleBtn.setAttribute('title', 'Collapse Post');
+                    }
                 }
 
                 const dlBtn = post.querySelector(`.${CONFIG.CLASSES.DOWNLOAD_BTN}`);
@@ -902,8 +1328,10 @@
                     if (dlBtn) dlBtn.setAttribute('title', 'Mark as Downloaded');
                 }
 
-                updateGapState(post);
-                updateGapState(getAdjacentPost(post, 'prev'));
+                if (PAGE_MODE === 'feed') {
+                    updateGapState(post);
+                    updateGapState(getAdjacentPost(post, 'prev'));
+                }
             });
         },
 
@@ -954,12 +1382,6 @@
     // =========================================================
     // POST FILTERING & DOM SCOPING UTILITIES
     // =========================================================
-
-    /**
-     * Returns the first element found from an ordered list of fallback
-     * selectors, or null if none match. Used to keep observer/query targets
-     * resilient to Reddit layout changes without hardcoding a single selector.
-     */
     function findFirstMatch(selectors) {
         for (const selector of selectors) {
             const match = document.querySelector(selector);
@@ -968,12 +1390,6 @@
         return null;
     }
 
-    /**
-     * True if the element lives inside the real Reddit sidebar (.side).
-     * The sidebar can contain widgets (e.g. recommended/promoted posts) that
-     * reuse .thing.link markup — this guard stops the script from ever
-     * treating those as real posts, regardless of how they were reached.
-     */
     function isInsideSidebar(element) {
         return Boolean(element && element.closest && element.closest(CONFIG.SELECTORS.SIDEBAR));
     }
@@ -990,15 +1406,11 @@
                 posts.push(...children);
             }
 
-            // Never process anything that lives inside the real sidebar (.side) —
-            // see isInsideSidebar() for why this matters.
             const validPosts = posts.filter(post => !isInsideSidebar(post));
-
             if (!validPosts.length) return;
 
             requestAnimationFrame(() => {
                 validPosts.forEach(post => {
-                    // Guard: already fully processed — skip.
                     if (post.querySelector(`.${CONFIG.CLASSES.DOWNLOAD_BTN}`)) {
                         post.classList.add(CONFIG.CLASSES.PROCESSED);
                         return;
@@ -1019,11 +1431,9 @@
                     actionContainer.appendChild(dlBtn);
 
                     if (PAGE_MODE === 'feed') {
-                        // Feed mode: full UI — collapse toggle + collapsed title + collapse state.
                         const btn = createToggleButton(post, postId, state.c);
                         const collapsedTitle = createCollapsedTitle(post);
 
-                        // Insert toggle above download button in the action container.
                         actionContainer.insertBefore(btn, dlBtn);
 
                         const rankElem = post.querySelector('.rank');
@@ -1046,9 +1456,6 @@
 
                         updateGapState(post);
                     } else {
-                        // Comments mode: download button only — no collapse UI, no collapse state.
-                        // The OP post (.thing.link) is at the top of the thread; comment
-                        // .thing elements are intentionally left untouched.
                         if (post.firstChild) {
                             post.insertBefore(actionContainer, post.firstChild);
                         } else {
@@ -1081,17 +1488,16 @@
         },
 
         bindEvents() {
-            document.addEventListener('visibilitychange', () => {
-                if (document.visibilityState === 'visible') {
-                    Storage.fetchCloudBackground(false, true);
-                }
+            // Pull fresh remote changes immediately on window focus as well as tab visibility
+            window.addEventListener('focus', () => {
+                Storage.fetchCloudBackground(false, true).catch(() => {});
             });
 
             setInterval(() => {
                 if (document.visibilityState === 'visible') {
-                    Storage.fetchCloudBackground(false, false);
+                    Storage.fetchCloudBackground(false, false).catch(() => {});
                 }
-            }, CONFIG.CLOUD_HISTORY_THROTTLE_MS);
+            }, CONFIG.CLOUD_POLL_INTERVAL_MS);
 
             window.addEventListener('neverEndingLoad', () => {
                 scheduleProcessing(document);
@@ -1101,14 +1507,6 @@
         startScanner() {
             processPosts();
 
-            // In comments mode the OP post is already in the DOM at load time, so
-            // processPosts() above will catch it. We still attach a lightweight observer
-            // in case the page re-renders the link element. We deliberately target the
-            // narrowest available post/comment container (COMMENTS_CONTAINER fallback
-            // chain) rather than div.content, because div.content also wraps the real
-            // sidebar (.side) on old Reddit — observing it would pick up sidebar-only
-            // widgets that reuse post markup. We do NOT observe document.body here —
-            // that would watch every comment mutation.
             const observerTarget = PAGE_MODE === 'comments'
                 ? (findFirstMatch(CONFIG.SELECTORS.COMMENTS_CONTAINER) || document.body)
                 : document.body;
